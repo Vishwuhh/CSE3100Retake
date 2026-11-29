@@ -153,3 +153,92 @@ int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock);
 int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock);
 int pthread_rwlock_unlock(pthread_rwlock_t *rwlock);
 ```
+## Pthread Read/Write Locks for Reading
+- first lock fucntion locks for **reading**
+  - thread gets read lock iff *no wrtiter has the lock and no writer is blocked on the lock*
+  - more than one thread can get the read lock
+## Pthread Read/Write Locks for Writing 
+- second lock function locks for **writing**
+  - thread gets write lock iff *no read or writer has the lock*
+    - will also wait for the read lock
+  - only one writer is allowed at any time
+## Barriers
+- the purpose of barriers are
+  - applications where work is done in phases
+  - must have "worker" threads wait for the entire group to be done before going to the next stage
+  - number of workers are known in prior
+## Barrier Example
+```C
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+
+struct thread_data { // simple thread data struct with an ID
+    int id;
+};
+
+pthread_barrier_t barrier; 
+
+void* thread_func(void* threadarg) {
+    struct thread_data* my_data = (struct thread_data*)threadarg;
+    int my_id = my_data -> id; // gets the id of the thread structure passed into the method
+
+    printf("Entering thread %d\n", my_id); // print that we started the thread with the given ID
+
+    // look at print out to see the effect of the barrier, and should see two Entering thread lines before the printouts 
+
+    pthread_barrier_wait(&barrier); // thread hits the barrier and will not proceed until enough threads have reached there too
+    int i;
+    // print some additional value after overcoming barrier
+    for(i = 0; i < 5; i++) {
+        printf("val is %d in thread %d \n", i, my_id);
+        // to get print outputs from two threads mixed together
+        // sleep(0);
+    }
+    pthread_exit(NULL);
+}
+
+int main () {
+    // creates thread ids and data structure, and also creates the barrier that will not overcome until two threads reaches it 
+    pthread_t thread_1, thread_2;
+    pthread_barrier_init(&barrier, NULL, 2);
+    struct thread_data thread_data_array[2];
+
+    thread_data_array[0].id = 0;
+    pthread_create(&thread_1, NULL, (void*)thread_func, &thread_data_array[0]); // launches the first thread with id of 0
+    printf("Thread &d created\n", thread_data_array[0].id);
+
+    // make sure the second thread is made very late
+    sleep(10); // to see that the barrier will now allow thread 0 to proceed
+
+    thread_data_array[1].id = 1;
+    pthread_create(&thread_2, NULL, (void*)thread_func, &thread_data_array[1]); // launch the second thread with id 1
+    printf("Thread %d created\n", thread_data_array[1].id);
+
+    // wait for threads to finish, and then destroy barrier
+    pthread_join(thread_1, NULL);
+    pthread_join(thread_2, NULL);
+    pthread_barrier_destroy(&barrier);
+
+    return 0;
+}
+```
+## Barrier Syntax
+```C
+#include <pthread.h>
+
+// create barrier, note the count argument
+int pthread_barrier_init(
+    pthread_barrier_t *restrict barrier,
+    const pthread_barrierattr_t *restrict attr,
+    unsigned count
+);
+// destroy a barrier
+int pthread_barrier_destroy(
+    pthread_barrier_t *barrier
+);
+// wait on a barrier, when the function returns one thread gets PTHRRAD_BARRIER_SERIAL_THREAD and others get 0
+int pthread_barrier_wait(
+    pthread_barrier_t *barrier
+);
+```
