@@ -90,7 +90,7 @@ int main(void) {
   - only one writer can write at a time
   - reading and writing cannot happen at the same time 
   - reader has to wait if a writer is writing, and a writer has to wait if there are readers present
-## Read-Write Lock Example
+## Read-Write Lock Example: Multiple Readers
 ```C
 // read and write lock
 pthread_rwlock_t rwlock; // supprts multiple readers and one writer
@@ -101,7 +101,55 @@ void ReaderA(void) {
     int done = 0;
     // lock thread for reading
     while(done != 1) {
-        
+        pthread_rwlock_rdlock(&rwlock); // locks the lock
+        printf("Reader A Value: %d\n", bufferValue); // reads value of global variable, buffer value
+        //pthread_rw_unlock(&rwunlock);
+        sleep(5);
     }
 }
+
+void ReaderB(void) {
+    printf("Reader B Thread\n");
+    int done = 0;
+    // lock thread for reading 
+    while(done != 1) {
+        pthread_rwlock_rdlock(&rwlock);
+        printf("Reader B Value: %d\n", bufferValue);
+        //pthread_rwlock_unlcok(&rwlock);
+        sleep(5);
+    }
+}
+
+int main(void) {
+    // initialize the lock
+    pthread_rwlock_init(&rwlock, NULL);
+    pthread_t tid1, tid2;
+    pthread_create(&tid1, NULL, (void*)ReaderA, NULL);
+    pthread_create(&tid2, NULL, (void*)ReaderB, NULL);
+    pthread_join(tid1, NULL);
+    pthread_join(tid2, NULL);
+    // destroy lock at the end 
+    pthread_rwlock_destroy(&rwlock);
+    return 0;
+}
+```
+- allows reader A and B to read at the same times since the read/write lock allows multuple readers at the same time 
+## Syntax for Pthread Read/Write Lock
+```C
+#include <pthread.h>
+pthread_rwlock_t rwlock; // defines read/write lock
+
+// initialize and destroy read/write lock
+int pthread_rwlock_init(
+    pthread_rwlock_t *restrict rwlock,
+    const pthread_rwlockattr_t *restrict attr
+);
+int pthread_rwlock_destroy(
+    pthread_rwlock_t *rwlock
+);
+
+// lock functions for readers and writers, and unlock
+int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock);
+int pthread_rwlock_unlock(pthread_rwlock_t *rwlock);
 ```
