@@ -592,6 +592,547 @@ partial[id] = sum;
 static int cross_barrier(void) {
     int result = pthread_barrier_wait(&phase);
 
-    // one partiicpants gets special success val
+    // one partiicpants gets special success value and others get zero, but this is NOT AN ERROR
+    if(result != PTHREAD_BARRIER_SERIAL_THREAD) {
+        CHECK(result);
+    }
+
+    return result; 
 }
+```
+- each workers calls the helper after writing partial sum, and the barrier prevents worker from reading partial[] BEFORE all other workers wrote their values in 
+
+4. have one selected worker calcualtes the total
+```C
+// cross_arrier waits for all partial sums, and one pariticipant gets the serial-thread val and performs combination
+if(cross_barrier() == PTHREAD_BARRIER_SERIAL_THREAD) {
+    total = 0;
+
+    for(int i = 0; i < WORKERS; ++i) {
+        total += partial[i];
+    }
+}
+```
+
+5. add second barrier
+- two barriers protect diff dependencies
+  - first = every partial sum
+  - second = combined total
+- without second barrier, worker could pass first and divide by total while the actual worker is calculating 
+```C
+cross_barrier();
+```
+
+6. normalize each assigned range
+```C
+// each worker knows the calculated total, and each writes only its own output elements
+for(int i = first; i < end; ++i) {
+    normalized[i] = input[i] / total;
+}
+```
+- main initializes the input and barrier before creating the workers
+```C
+for(int i = 0; i < N; ++i) {
+    input[i] = i + 1;
+}
+// only the three workers call barrier, main doesn't participate so it isn't included in the count
+CHECK(pthread_barrier_init(&phase, NULL, WORKERS));
+```
+- after making workers, main joins them and validates output
+```C
+for(int i = 0l i < WORKERS; ++i) {
+    CHECK(pthread_join(threads[i], NULL));
+}
+
+double sum = 0;
+double expected = (double)N * (N+1) / 2;
+
+// use tolerance for floating-point comparisons
+assert(fabs(total-expected) < 1e-12);
+
+for(int i = 0; i < N; ++i) {
+    assert(fabs(normalized[i] - (i+1) / expected) < 1e-12);
+    sum += normalized[i];
+}
+
+assert(fabs(sum - 1.0) < 1e-12);
+
+CHECK(pthread_barrier_destroy(&phase));
+```
+
+## Problem 6
+> A dashboard contains version and checksum, with:
+```C
+checksum == 10 * version
+```
+> Create two writers performing 2000 updates each and three readers taking 2000 snapshots each. Readers must always obtain a consistent pair. Allow concurrent readers and exclusive writers.
+
+1. treat both fields as one protected record
+```C
+enum {
+    READERS = 2,
+    WRITERS = 2,
+    ITERATIONS = 2000
+};
+
+// shared integers initially contain zero
+static int version, checksum
+
+// one lock protects relationship between both fields 
+static pthread_rwlock_t rwlock;
+```
+- protected property involves **both values together**
+
+2. initialize one read-write lock
+- before creating workers in main
+```C
+CHECK(pthread_rwlock_init(&rwlock, NULL));
+```
+- lock permits several readers at a time, one writer at a time, and no reader while writer holds the lock
+
+3. writers acquire an exclusive write lock
+```C
+static void *writer(void *argument) {
+    // worker doesnt need argument data
+    (void)argument;
+
+    for(int i = 0; i < ITERATIONS; ++i) {
+        // wait until exclusive access is available
+        CHECK(pthread_rwlock_wrlock(&rwlock));
+        // pair is temp inconsistent between statements but no readrr or any other writer can enter
+        ++version;
+        checksum = 10 * version;
+        // record is consistent before releasing the lock
+        CHECK(pthread_rwlock_unlock(&rwlock));
+    }
+    return NULL;
+}
+```
+
+4. readers copy both fields under shared read lock
+```C
+static void *reader(void *argument) {
+    (void)argument;
+    
+    for(int i = 0; i < ITERATIONS; ++i) {
+        // several readers may hold this lock together
+        CHECK(pthread_rwlock_rdlock(&rwlock));
+
+        // copy both fields while writers are excluded
+        int v = version;
+        int c = checksum;
+
+        CHECK(pthread_rwlock_unlock(&rwlock));
+
+        // local copies, later dashboard changes cannot alter them
+        asser(c == 10*v);
+    }
+    return NULL;
+}
+```
+
+5. join before checking the final state
+- original creation loop alternates readers and writers 
+```C
+pthread_t threads[READERS + WRITERS];
+
+for (int i = 0; i < READERS + WRITERS; ++i) {
+    // for i = 0, 1, 2, 3, 4: r, w, r, w, r
+    // gives three readers and two writers
+    CHECK(pthread_create(
+        &threads[i],
+        NULL,
+        i % 2 ? writer : reader,
+        NULL
+    ));
+}
+
+for(int i = 0; i < READERS + WRITERS; ++i) {
+    CHECK(pthread_join(threads[i], NULL));
+}
+
+// two writers each performed 2000 increments
+assert(version == WRITERS * ITERATIONS);
+assert(checksum == 10 * version);
+
+// nobody can still hold or request the lock
+CHECK(pthread_rwlock_destroy(&rwlock));
+```
+
+## Problem 7
+> Implement a read-write lock using one mutex, two condition variables, and active/waiting counters.
+> In writer-preference mode, new readers must wait once a writer is queued. Then support reader preference and explain possible starvation.
+
+1. define the bookkeeping 
+```C
+// original program defaults to writer prederence, compiler def of WRITER_PREFERENCE = 0 selects reader preference instead
+#ifdef WRITER_PREFERENCE
+#define WRITER_PREFERENCE 1
+#endif
+
+static struct {
+    pthread_mutex_t mutex;
+
+    pthread_cond_t can_read;
+    pthread_cond_t can_write;
+
+    int readers; // active readers
+    int writing; // if one writer is active
+    int waiting_readers; // readers needing admission
+    int waiting_writers; // writers needing admission
+} lock = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER;
+    .can_read = PTHREAD_COND_INITIALIZER;
+    .can_write = PTHREAD_COND_INITIALIZER;
+};
+```
+- counters initally contain zero, internal mutex protects the counters and admissions decisions
+
+2. derive the writer-preference reader predicate
+```C
+static void read_lock(void) {
+    CHECK(pthread_mutex_lock(&lock.mutex));
+
+    // record the reader is requesting entry
+    ++lock.waiting_readers;
+
+    // always wait for active writer, in writer-prefrerence mode also wait if any writer has requested entry
+    while(lock.writing || 
+    (WRITER_PREFERENCE && lock.waiting_writers > 0)) {
+        CHECK(pthread_cond_wait(&lock.can_read, &lock.mutex));
+    }
+
+    // move this reader from waiting to active
+    --lock.waiting_readers;
+    ++lock.readers;
+
+    assert(!lock.writing);
+
+    // release bookkeping protection before actiual read
+    CHECK(pthread_mutex_unlock(&lock.mutex));
+}
+```
+- with WRITER_PREFRENCE == 1, condition means
+```C
+// reader waits while this is true
+lock.writing || lock.waiting_writers > 0
+```
+- if it is zero, readers only wait for an active writer
+
+3. derive the writer predicate
+```C
+static void write_lock(void) {
+    CHECK(pthread_mutex_lock(&lock.mutex));
+
+    // announce waiting writer BEFORE sleeping, new readers could see a writer is queued
+    ++lock.waiting_writers;
+
+    // always wait for an active writer or any active readers, and in reader-preference mode, defer to waiting readers
+    while(lock.writing ||lock.readers > 0 || 
+    (!WRITER_PREFERENCE && lock.waiting_readers > 0)) {
+            CHECK(pthread_cond_wait(&lock.can_write, &lock.mutex));
+        }
+    // move writer from waiting to active
+    --lock.waiting_writers;
+    lock.writing = 1;
+
+    assert(lock.readers == 0);
+
+    CHECK(pthread_mutex_unlock(&lock.mutex));
+}
+```
+- writer cannot enter while any incompatible user is active
+
+4. understand why internal mutex is released
+- caller accesses dashboard after read_lock() or write_lock() returns
+```C
+// readers protected operation
+read_lock();
+
+int v = version;
+int c = checksum;
+
+read_unlock();
+
+assert(c == 10 * v);
+
+
+// writers protected operation
+write_lock();
+
+++version;
+checksum = 10 * version;
+
+write_unlock();
+```
+- internal mutex is not held during these data accesses
+  - readers > 0 prevents writers from entering
+  - writing == 1 prevents readers and other writers from entering 
+
+5. notify a writer when last reader leaves
+```C
+static void read_unlock(void) {
+    CHECK(pthread_mutex_lock(&lock.mutex);
+
+    assert(lock.readers > 0);
+
+    // reader is no longer accessing protected data
+    --lock.readers;
+
+    // writer can become eligible only when every active, reader has finished
+    if(lock.readers == 0) {
+        // reader-preference mode gives queued readers priority
+        if(!WRITER_PREFERENCE && lock.waiting_readers > 0) {
+            CHECK(pthread_cond_broadcast(&lock.can_write));
+        }
+    }
+
+    CHECK(pthread_mutex_unlock(&lock.mutex));
+}
+```
+- writer has to wait until ALL readers have finished reading data
+
+6. prefer writers when writer leaves
+```C
+static void write_unlock(void) {
+    CHECK(pthread_mutex_lock(&lock.mutex));
+
+    assert(lock.writing);
+
+    // protected write op has finished
+    lock.writing = 0;
+
+    if(WRITER_PREFERENCE) {
+        // writer preference: choose a queued writer before releasing readers
+        if(lock.waiting_writers > 0) {
+            CHECK(pthread_cond_signal(&lock.can_write));
+        } else {
+            CHECK(pthread_cond_broadcast(&lock.can_read));
+        }
+    } else {
+        // reader preference: release waiting readers before considering writers
+        if(lock.waiting_readers > 0) {
+            CHECK(pthread_cond_broadcast(&lock.can_read));
+        } else {
+            CHECK(pthread_cond_signal(&lock.can_write));
+        }
+    }
+    CHECK(pthread_mutex_unlock(&lock.mutex));
+}
+```
+
+## Problem 8
+> Create a worker that waits indefinitely on a condition variable. Main must cancel it, join it, verify PTHREAD_CANCELED, and successfully lock the mutex afterward.
+> Use default deferred cancellation and a cleanup handler.
+
+1. recognize that cancellation is a request
+```C
+// request cancellation of the target worker, successful return means the request succeeded (does NOT mean thr worker has already terminated)
+CHECK(pthread_cancel(thread));
+```
+- deferred cancellation causes worker to acts on the request at a cancellation point
+  - pthread_cond_wait() is one point
+- main still needs pthread_join() to wait for termination
+
+2. install cleanup handler after getting mutex
+- handler releases mutex
+```C
+static void release_mutex(void *argument) {
+    // argument is the address of the mutex that worker owns when cleanup runs
+    pthread_mutex_t *held_mutex = argument;
+    CHECK(pthread_mutex_unlock(held_mutex));
+}
+```
+- inside the worker
+```C
+// acquire mutex before waiting on condition variable
+CHECK(pthread_mutex_lock(&mutex));
+
+// register cleanup before reaching cancellation point
+pthread_cleanup_push(release_mutex, &mutex);
+```
+
+3. wait with cleanup installed
+```C
+for(;;) {
+    // normally release mutex and wait, and then reacquire mutex when returning
+    // loop continues if ordinary wakeup occurs
+    CHECK(pthread_cond_wait(&changed, &mutex));
+}
+```
+- worker has no normal completion condition since it is designed to finish through cancellation
+  - request arriving before the worker reaches the wait can remain pendingf until the cancellation point
+
+4. understand mutex behavior during cancellation
+- when cancellation is acted on in wait
+  - worker reacquires the mutex
+  - cancellation cleanup handler returns
+  - handler unlocks mutex
+  - worker terminates
+- complete worker is
+```C
+static void *worker(void *argument) {
+    (void)argument;
+
+    CHECK(pthread_cond_wait(&changed, &mutex));
+
+    // register cleanup while worker owns mutex
+    pthread_cleanup_push(release_mutex, &mutex);
+
+    for(;;) {
+        CHECK(pthread_cond_wait(&changed, &mutex));
+    }
+
+    // keep push and pop paired, if reached norally, pop(1) removes and executes handler 
+    // intended cancellation path invokes handler directly, does not resume execution here
+    pthread_cleanup_pop(1);
+
+    return NULL;
+}
+```
+- push/pop pair matters since interfaces may be macros that introduce scopes
+  - without unlock handler, canceled worker would leave the mutex locked
+
+5. join and inspect result
+- main initializes objects and creates worker
+```C
+CHECK(pthread_mutex_init(&mutex, NULL));
+CHECK(pthread_cond_init(&changed, NULL));
+
+pthread_t thread;
+
+CHECK(pthread_create(&thread, NULL, worker, NULL));
+```
+- then it requests cancellation and waits
+```C
+CHECK(pthread_cancel(thread));
+
+void *result;
+
+// wait until cancellation and cleanup is finished
+CHECK(pthread_join(thread, &result));
+// canceled thread supplies distinguished result value
+assert(result == PTHREAD_CANCELLED); // special status, NOT heap allocation
+```
+
+6. verify cleanup by acquiring mutex
+```C
+// worker terminated, lock operation can succeed because cleanup released it
+CHECK(pthread_mutex_lock(&changed));
+CHECK(pthread_mutex_destroy(&mutex));
+
+printf("canceled; mutex released\n");
+
+// not thread can still use these objects
+CHECK(pthread_cond_destroy(&changed));
+CHECK(pthread_mutex_destroy(&mutex));
+```
+
+## Problem 9
+> Create three threads:
+> A producer sends integers 1 through 6.
+> A squarer receives each integer and sends its square.
+> A collector prints the squares and returns their count and sum.
+> 
+> Use two one-slot channels: producer → squarer and squarer → collector. Senders wait when their channel is full. Receivers wait when it is empty.
+> Propagate end-of-input through the pipeline, ensuring the final buffered value is processed before a receiver terminates.
+
+1. model the two channels 
+```C
+typedef struct {
+    long value; // single buffered value
+    int full; // whether a value is waiting
+    int closed; // whether any future value can arrive
+
+    pthread_mutex_t mutex;
+    pthread_cond_t can_read;
+    pthread_cond_t can_write;
+} Channel;
+
+static Channel first_channel;
+static Channel second_channel;
+```
+- connections are
+    - first_channel
+      - sender (producer) -> reciever (squarer)
+    - second_channel
+      - sender (squarer) -> reciever (collector)
+
+2. send one value
+```C
+static void send_value(Channel *channel, long value) {
+    CHECK(pthread_mutex_lock(&channel->mutex));
+
+    // wait until previous value has been removed
+    while(channel->full) {
+        CHECK(pthread_cond_wait(
+            &channel->can_write,
+            &channel->mutex
+        ));
+    }
+    // channel's sender must not send after closing it
+    assert(!channel->closed);
+    // store the valye and record that the slot is occupied
+    channel->value = value;
+    channel->full = 1;
+
+    // reciever may now be able to proceed
+    CHECK(pthread_cond_signal(&channel->can_read));
+    CHECK(pthread_mutex_unlock(&channel->mutex));
+}
+```
+
+3. recieve a value or detect drained closure
+```C
+static int recieve_value(Channeln*channel, long *value) {
+    CHECK(pthread_mutex_lock(&channel->mutex));
+
+    // wait only while no value is available AND another value could still arrive 
+    while(!channel->full && !channel->closed) {
+        CHECK(pthread_cond_wait(
+            &channel->can_read,
+            &channel->mutex
+        ));
+    }
+    // if no value exists after loop, channel must be closed and is the permanent end of output
+    if(!channel->full) {
+        CHECK(pthread_mutex_unlock(&channel->mutex));
+        return 0;
+    }
+
+    // copy out pending value even if channel is closed
+    *value = channel->value;
+    // removing the value frees slot
+    channel->full = 0;
+
+    CHECK(pthread_cond_signal(&channel->can_write));
+    CHECK(pthread_mutex_unlock(&channel->mutex));
+
+    return 1;
+}
+```
+
+4. connect the stages and propagate closure
+- closing channel records persistent state and notifies reciever
+```C
+static void close_channel(Channel *channel) {
+    CHECK(pthread_mutex_lock(&channel->mutex));
+
+    channel->closed = 1;
+
+    // dont clear full here, reciever must drain any pending values
+    CHECK(pthread_cond_broadcast(&channel->can_read));
+    CHECK(pthread_mutex_unlock(&channel->mutex));
+}
+```
+- producer sends its values and then closes first value
+```C
+for(long value = 1; value <= 6; ++values) {
+    send_value(&first_channel, value);
+}
+close_channel(&first_channel);
+```
+- squarer then connects the two channels
+```C
+for(long value = 1; value <= 6)
 ```
